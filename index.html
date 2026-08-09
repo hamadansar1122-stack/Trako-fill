@@ -1,32 +1,60 @@
 <!DOCTYPE html>
-<html lang="ur">
+<html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>3D Model Viewer & Downloader</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Trako Player & Exporter</title>
+  
   <style>
-    * { margin: 0; padding: 0; box-sizing: border-box; }
+    * { margin: 0; padding: 0; box-sizing: border-box; touch-action: manipulation; user-select: none; }
     body, html { width: 100%; height: 100%; overflow: hidden; font-family: Arial, sans-serif; background: #121212; color: #fff; }
-    
     #canvas-container { width: 100vw; height: 100vh; display: block; }
 
-    #ui-container {
-      position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%);
-      display: flex; gap: 10px; background: rgba(30, 30, 30, 0.85); padding: 12px 20px;
-      border-radius: 10px; border: 1px solid #444; z-index: 10; align-items: center;
+    #top-bar {
+      position: absolute; top: 12px; left: 12px; right: 12px; z-index: 10;
+      display: flex; gap: 8px; justify-content: space-between; align-items: center;
+      background: rgba(20, 20, 20, 0.85); padding: 10px; border-radius: 8px; border: 1px solid #333;
     }
-
     .btn {
-      background: #28a745; color: white; border: none; padding: 10px 18px;
-      font-size: 0.9rem; font-weight: bold; border-radius: 6px; cursor: pointer;
-      display: flex; align-items: center; gap: 6px; transition: 0.2s;
+      background: #007bff; color: white; padding: 8px 14px; border: none; border-radius: 6px;
+      font-weight: bold; font-size: 0.85rem; cursor: pointer; display: flex; align-items: center; gap: 5px;
     }
-    .btn:hover { background: #218838; }
-    .btn-blue { background: #007bff; }
-    .btn-blue:hover { background: #0069d9; }
+    .btn-green { background: #28a745; }
+    .btn-purple { background: #6f42c1; }
 
-    #file-input { display: none; }
+    #status-msg {
+      position: absolute; top: 70px; left: 50%; transform: translateX(-50%);
+      background: rgba(0,0,0,0.8); padding: 8px 16px; border-radius: 20px;
+      font-size: 0.85rem; color: #ff9800; border: 1px solid #444; z-index: 10;
+    }
+
+    #anim-bar {
+      position: absolute; bottom: 12px; left: 12px; right: 12px; z-index: 10;
+      background: rgba(20, 20, 20, 0.85); padding: 10px; border-radius: 8px; border: 1px solid #333;
+      display: flex; gap: 8px; align-items: center; overflow-x: auto;
+    }
+    .anim-btn {
+      background: #333; color: #fff; border: 1px solid #555; padding: 6px 12px;
+      border-radius: 15px; font-size: 0.75rem; cursor: pointer; white-space: nowrap;
+    }
+    .anim-btn.active { background: #6f42c1; border-color: #a170fb; }
   </style>
+</head>
+<body>
+
+  <div id="top-bar">
+    <div style="font-weight: bold; color: #007bff;">Trako Exporter</div>
+    <div style="display: flex; gap: 8px;">
+      <button id="download-glb-btn" class="btn btn-green">Download GLB</button>
+      <button id="download-gltf-btn" class="btn btn-purple">Download GLTF</button>
+    </div>
+  </div>
+
+  <div id="status-msg">Loading animated model from project...</div>
+  
+  <div id="anim-bar"></div>
+
+  <div id="canvas-container"></div>
 
   <script type="importmap">
     {
@@ -36,28 +64,22 @@
       }
     }
   </script>
-</head>
-<body>
-
-  <div id="canvas-container"></div>
-
-  <div id="ui-container">
-    <label for="file-input" class="btn btn-blue">Upload GLB/GLTF</label>
-    <input type="file" id="file-input" accept=".glb, .gltf">
-    <button id="download-btn" class="btn" style="display: none;">Download Model (.GLB)</button>
-  </div>
 
   <script type="module">
     import * as THREE from 'three';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+    import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
     const container = document.getElementById('canvas-container');
+    const statusMsg = document.getElementById('status-msg');
+    const animBar = document.getElementById('anim-bar');
+
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x1a1a1a);
+    scene.background = new THREE.Color(0x151515);
 
     const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
-    camera.position.set(0, 2, 5);
+    camera.position.set(0, 2, 6);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true });
     renderer.setSize(window.innerWidth, window.innerHeight);
@@ -69,55 +91,181 @@
     dirLight.position.set(5, 10, 5);
     scene.add(dirLight);
 
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
+    const orbit = new OrbitControls(camera, renderer.domElement);
+    orbit.enableDamping = true;
 
+    let currentModel = null;
     let mixer = null;
-    let currentModelUrl = null;
+    let parsedAnimations = [];
+    let bonesList = [];
 
-    document.getElementById('file-input').addEventListener('change', function(e) {
-      const file = e.target.files[0];
-      if (!file) return;
+    // --- AUTOMATIC LOAD FROM LOCALSTORAGE ---
+    function loadSyncedModel() {
+      const rawData = localStorage.getItem('trako_export_data');
+      if (!rawData) {
+        statusMsg.innerText = "No model found! Pehle editor se 'Open Web Link' par click karein.";
+        return;
+      }
 
-      currentModelUrl = URL.createObjectURL(file);
-      loadModel(currentModelUrl);
+      try {
+        const payload = JSON.parse(rawData);
+        if (!payload.modelBase64) {
+          statusMsg.innerText = "Model data missing!";
+          return;
+        }
 
-      const dlBtn = document.getElementById('download-btn');
-      dlBtn.style.display = 'flex';
-    });
+        const loader = new GLTFLoader();
+        loader.load(payload.modelBase64, (gltf) => {
+          currentModel = gltf.scene;
 
-    function loadModel(url) {
-      const loader = new GLTFLoader();
-      loader.load(url, function(gltf) {
-        scene.children.forEach(child => {
-          if (child.type === 'Group') scene.remove(child);
+          currentModel.traverse((child) => {
+            if (child.isMesh) {
+              child.material.depthWrite = true;
+              child.material.depthTest = true;
+            }
+            if (child.isBone) {
+              bonesList.push(child);
+            }
+          });
+
+          const box = new THREE.Box3().setFromObject(currentModel);
+          const center = box.getCenter(new THREE.Vector3());
+          currentModel.position.sub(center);
+
+          scene.add(currentModel);
+
+          // Convert Keyframe Data into THREE.AnimationClip
+          buildAnimationClips(payload.animations);
+
+          if (parsedAnimations.length > 0) {
+            mixer = new THREE.AnimationMixer(currentModel);
+            playAnimation(0);
+          }
+
+          statusMsg.style.display = 'none';
         });
 
-        const model = gltf.scene;
-        scene.add(model);
+      } catch(e) {
+        console.error(e);
+        statusMsg.innerText = "Error loading 3D data!";
+      }
+    }
 
-        const box = new THREE.Box3().setFromObject(model);
-        const center = box.getCenter(new THREE.Vector3());
-        model.position.sub(center);
+    // --- CONVERT KEYFRAMES TO ANIMATION CLIPS ---
+    function buildAnimationClips(rawAnimations) {
+      if (!rawAnimations) return;
 
-        if (gltf.animations && gltf.animations.length > 0) {
-          mixer = new THREE.AnimationMixer(model);
-          gltf.animations.forEach(clip => {
-            const action = mixer.clipAction(clip);
-            action.play();
+      parsedAnimations = [];
+      animBar.innerHTML = '';
+
+      Object.keys(rawAnimations).forEach((clipName, idx) => {
+        const frameKeys = Object.keys(rawAnimations[clipName]).map(Number).sort((a,b) => a - b);
+        if (frameKeys.length === 0) return;
+
+        const tracks = [];
+        const boneMap = {};
+
+        // Grouping keyframes per bone
+        frameKeys.forEach((frame) => {
+          const time = frame / 30; // 30 FPS
+          const frameBones = rawAnimations[clipName][frame];
+
+          frameBones.forEach((bData) => {
+            const boneName = bData.n || bData.name;
+            if (!boneMap[boneName]) {
+              boneMap[boneName] = { times: [], quaternions: [] };
+            }
+            boneMap[boneName].times.push(time);
+            
+            const q = bData.q || [bData.quaternion._x, bData.quaternion._y, bData.quaternion._z, bData.quaternion._w];
+            boneMap[boneName].quaternions.push(...q);
           });
-        }
+        });
+
+        // Create QuaternionKeyframeTrack for each bone
+        Object.keys(boneMap).forEach((boneName) => {
+          const trackData = boneMap[boneName];
+          if (trackData.times.length > 0) {
+            const track = new THREE.QuaternionKeyframeTrack(
+              `${boneName}.quaternion`,
+              trackData.times,
+              trackData.quaternions
+            );
+            tracks.push(track);
+          }
+        });
+
+        const clip = new THREE.AnimationClip(clipName, -1, tracks);
+        parsedAnimations.push(clip);
+
+        // UI Clip Button
+        const btn = document.createElement('button');
+        btn.className = 'anim-btn' + (idx === 0 ? ' active' : '');
+        btn.innerText = clipName;
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.anim-btn').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+          playAnimation(idx);
+        });
+        animBar.appendChild(btn);
       });
     }
 
-    document.getElementById('download-btn').addEventListener('click', function() {
-      if (!currentModelUrl) return;
-      const a = document.createElement('a');
-      a.href = currentModelUrl;
-      a.download = 'Animated_Model.glb';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
+    function playAnimation(index) {
+      if (!mixer || !parsedAnimations[index]) return;
+      mixer.stopAllAction();
+      const action = mixer.clipAction(parsedAnimations[index]);
+      action.play();
+    }
+
+    // --- DOWNLOAD AS GLB / GLTF ---
+    function exportModel(isBinary) {
+      if (!currentModel) {
+        alert("Koi model loaded nahi hai!");
+        return;
+      }
+
+      const exporter = new GLTFExporter();
+      const options = {
+        binary: isBinary,
+        animations: parsedAnimations
+      };
+
+      exporter.parse(currentModel, (result) => {
+        if (isBinary) {
+          saveArrayBuffer(result, 'Trako_Model.glb');
+        } else {
+          const output = JSON.stringify(result, null, 2);
+          saveString(output, 'Trako_Model.gltf');
+        }
+      }, (error) => {
+        console.error('Export Error:', error);
+      }, options);
+    }
+
+    function saveArrayBuffer(buffer, filename) {
+      const blob = new Blob([buffer], { type: 'application/octet-stream' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = filename;
+      link.click();
+    }
+
+    function saveString(text, filename) {
+      const blob = new Blob([text], { type: 'text/plain' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = filename;
+      link.click();
+    }
+
+    document.getElementById('download-glb-btn').addEventListener('click', () => exportModel(true));
+    document.getElementById('download-gltf-btn').addEventListener('click', () => exportModel(false));
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
     });
 
     const clock = new THREE.Clock();
@@ -125,16 +273,12 @@
       requestAnimationFrame(animate);
       const delta = clock.getDelta();
       if (mixer) mixer.update(delta);
-      controls.update();
+      orbit.update();
       renderer.render(scene, camera);
     }
-    animate();
 
-    window.addEventListener('resize', function() {
-      camera.aspect = window.innerWidth / window.innerHeight;
-      camera.updateProjectionMatrix();
-      renderer.setSize(window.innerWidth, window.innerHeight);
-    });
+    loadSyncedModel();
+    animate();
   </script>
 </body>
 </html>
